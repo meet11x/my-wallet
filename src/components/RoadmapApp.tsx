@@ -4,6 +4,7 @@ import { useState } from "react";
 import {
   BarChart3,
   CalendarDays,
+  LogOut,
   Mail,
   Receipt,
   Wallet,
@@ -28,6 +29,7 @@ import type {
 type TabId = "overview" | "challenge" | "wallet" | "expenses" | "notifications";
 
 interface RoadmapAppProps {
+  userEmail: string;
   initialState: RoadmapState;
   initialAnalytics: AnalyticsSummary;
   storageMode: "mongodb" | "local-json";
@@ -35,6 +37,7 @@ interface RoadmapAppProps {
 }
 
 export function RoadmapApp({
+  userEmail,
   initialState,
   initialAnalytics,
   storageMode,
@@ -239,11 +242,28 @@ export function RoadmapApp({
             </h1>
           </div>
 
-          <div className="flex items-center gap-2 rounded-lg bg-white/10 px-3 py-1.5 text-xs ring-1 ring-white/15">
-            <span className="text-slate-300">Goal Left</span>
-            <span className="font-mono-num font-semibold text-white">
-              {formatINR(analytics.goalRemaining)}
+          <div className="flex items-center gap-2 sm:gap-3">
+            <div className="hidden items-center gap-2 rounded-lg bg-white/10 px-3 py-1.5 text-xs ring-1 ring-white/15 sm:flex">
+              <span className="text-slate-300">Goal Left</span>
+              <span className="font-mono-num font-semibold text-white">
+                {formatINR(analytics.goalRemaining)}
+              </span>
+            </div>
+            <span className="hidden max-w-[160px] truncate text-xs text-slate-300 md:inline">
+              {userEmail}
             </span>
+            <button
+              type="button"
+              onClick={async () => {
+                await fetch("/api/auth/logout", { method: "POST" });
+                window.location.reload();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 text-xs font-medium text-white ring-1 ring-white/15 transition hover:bg-white/20 active:scale-[0.98]"
+              title={`Signed in as ${userEmail}`}
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Logout</span>
+            </button>
           </div>
         </div>
       </header>

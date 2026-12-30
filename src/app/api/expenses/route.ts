@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getCurrentUserEmail } from "@/lib/auth";
 import { computeAnalytics } from "@/lib/challenge";
 import { mutateState } from "@/lib/db";
 import type { ExpenseCategory, PaymentMode } from "@/types/roadmap";
@@ -17,6 +18,11 @@ const VALID_MODES: PaymentMode[] = ["UPI", "Cash", "Card", "NetBanking"];
 
 export async function POST(req: NextRequest) {
   try {
+    const userEmail = await getCurrentUserEmail();
+    if (!userEmail) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
     const body = (await req.json()) as {
       amount?: number;
       description?: string;
@@ -56,7 +62,7 @@ export async function POST(req: NextRequest) {
       createdAt: nowIso,
     };
 
-    const state = await mutateState((current) => ({
+    const state = await mutateState(userEmail, (current) => ({
       ...current,
       expenses: [entry, ...current.expenses],
     }));
@@ -77,12 +83,17 @@ export async function POST(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
+    const userEmail = await getCurrentUserEmail();
+    if (!userEmail) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
     const id = req.nextUrl.searchParams.get("id");
     if (!id) {
       return NextResponse.json({ error: "Missing id" }, { status: 400 });
     }
 
-    const state = await mutateState((current) => ({
+    const state = await mutateState(userEmail, (current) => ({
       ...current,
       expenses: current.expenses.filter((e) => e.id !== id),
     }));

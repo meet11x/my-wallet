@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { mutateState, readState } from "@/lib/db";
+import { listAllUserStates, mutateState } from "@/lib/db";
 import { sendRoadmapEmail } from "@/lib/mailer";
 
 export const dynamic = "force-dynamic";
@@ -14,30 +14,37 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const state = await readState();
-    if (!state.settings.reminderEnabled || !state.settings.email) {
-      return NextResponse.json({
-        skipped: true,
-        reason: "Reminders disabled or recipient email not set",
+    const allUsers = await listAllUserStates();
+    const summary: Array<{ email: string; ok: boolean; message: string }> = [];
+
+    for (const { userEmail, state } of allUsers) {
+      const recipient = state.settings.email || userEmail;
+      if (!state.settings.reminderEnabled || !recipient) {
+        continue;
+      }
+
+      const result = await sendRoadmapEmail(state, "reminder", recipient);
+      await mutateState(userEmail, (latest) => ({
+        ...latest,
+        settings: {
+          ...latest.settings,
+          lastReminderSentAt: result.ok
+            ? new Date().toISOString()
+            : latest.settings.lastReminderSentAt,
+        },
+        emailLogs: [result.log, ...latest.emailLogs].slice(0, 30),
+      }));
+
+      summary.push({
+        email: recipient,
+        ok: result.ok,
+        message: result.message,
       });
     }
 
-    const result = await sendRoadmapEmail(state, "reminder");
-    await mutateState((latest) => ({
-      ...latest,
-      settings: {
-        ...latest.settings,
-        lastReminderSentAt: result.ok
-          ? new Date().toISOString()
-          : latest.settings.lastReminderSentAt,
-      },
-      emailLogs: [result.log, ...latest.emailLogs].slice(0, 30),
-    }));
-
     return NextResponse.json({
-      ok: result.ok,
-      configured: result.configured,
-      message: result.message,
+      processed: summary.length,
+      results: summary,
     });
   } catch (error) {
     console.error("GET /api/cron/reminder error:", error);

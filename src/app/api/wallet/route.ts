@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getCurrentUserEmail } from "@/lib/auth";
 import { computeAnalytics } from "@/lib/challenge";
 import { mutateState } from "@/lib/db";
 import type { WalletSource } from "@/types/roadmap";
@@ -7,6 +8,11 @@ const VALID_SOURCES: WalletSource[] = ["SIP", "Cash", "FD/RD", "Bonus", "Other"]
 
 export async function POST(req: NextRequest) {
   try {
+    const userEmail = await getCurrentUserEmail();
+    if (!userEmail) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
     const body = (await req.json()) as {
       amount?: number;
       source?: WalletSource;
@@ -24,7 +30,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const source: WalletSource = VALID_SOURCES.includes(body.source as WalletSource)
+    const source: WalletSource = VALID_SOURCES.includes(
+      body.source as WalletSource
+    )
       ? (body.source as WalletSource)
       : "SIP";
 
@@ -40,7 +48,7 @@ export async function POST(req: NextRequest) {
       createdAt: nowIso,
     };
 
-    const state = await mutateState((current) => ({
+    const state = await mutateState(userEmail, (current) => ({
       ...current,
       walletSavings: [entry, ...current.walletSavings],
     }));
@@ -61,12 +69,17 @@ export async function POST(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
+    const userEmail = await getCurrentUserEmail();
+    if (!userEmail) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
     const body = (await req.json()) as { id?: string; bankMarked?: boolean };
     if (!body.id) {
       return NextResponse.json({ error: "Missing entry id" }, { status: 400 });
     }
 
-    const state = await mutateState((current) => ({
+    const state = await mutateState(userEmail, (current) => ({
       ...current,
       walletSavings: current.walletSavings.map((w) =>
         w.id === body.id
@@ -96,12 +109,17 @@ export async function PATCH(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
+    const userEmail = await getCurrentUserEmail();
+    if (!userEmail) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
     const id = req.nextUrl.searchParams.get("id");
     if (!id) {
       return NextResponse.json({ error: "Missing id" }, { status: 400 });
     }
 
-    const state = await mutateState((current) => ({
+    const state = await mutateState(userEmail, (current) => ({
       ...current,
       walletSavings: current.walletSavings.filter((w) => w.id !== id),
     }));

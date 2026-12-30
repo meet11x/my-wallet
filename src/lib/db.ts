@@ -2,6 +2,7 @@ import dns from "dns";
 import { promises as fs } from "fs";
 import path from "path";
 import { MongoClient } from "mongodb";
+import { normalizeEmail } from "@/lib/auth";
 import {
   createInitialDays,
   DEFAULT_ROADMAP_YEAR,
@@ -10,10 +11,20 @@ import {
 import type { RoadmapState } from "@/types/roadmap";
 
 const DATA_DIR = path.join(process.cwd(), "data");
-const DATA_FILE = path.join(DATA_DIR, "db.json");
-const STATE_DOC_ID = "default";
+const STATES_DIR = path.join(DATA_DIR, "states");
+const USERS_FILE = path.join(DATA_DIR, "users.json");
 const DB_NAME = process.env.MONGODB_DB || "my_roadmap";
-const COLLECTION_NAME = "roadmap_state";
+const STATE_COLLECTION = "roadmap_state";
+const USERS_COLLECTION = "users";
+
+export interface UserRecord {
+  email: string;
+  name: string;
+  passwordHash: string;
+  createdAt: string;
+}
+
+type UserDoc = UserRecord & { _id: string };
 
 type RoadmapDoc = {
   _id: string;
@@ -32,7 +43,6 @@ function getMongoUri(): string | null {
 }
 
 async function resolveSrvViaDoH(srvUri: string): Promise<string> {
-  // Parse mongodb+srv://[user:pass@]host[/db][?query]
   const withoutProto = srvUri.slice("mongodb+srv://".length);
   const atIdx = withoutProto.indexOf("@");
   const authPart = atIdx !== -1 ? withoutProto.slice(0, atIdx + 1) : "";
@@ -44,7 +54,6 @@ async function resolveSrvViaDoH(srvUri: string): Promise<string> {
     slashIdx !== -1 ? slashIdx : qIdx !== -1 ? qIdx : rest.length;
   const host = rest.slice(0, hostEnd);
   const pathAndQuery = rest.slice(hostEnd);
-
   const [dbPath, rawQuery = ""] = pathAndQuery.split("?");
 
   const [srvRes, txtRes] = await Promise.all([
@@ -97,7 +106,11 @@ async function connectMongo(uri: string): Promise<MongoClient> {
       return await new MongoClient(uri).connect();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("querySrv") || msg.includes("ECONNREFUSED") || msg.includes("ETIMEOUT")) {
+      if (
+        msg.includes("querySrv") ||
+        msg.includes("ECONNREFUSED") ||
+        msg.includes("ETIMEOUT")
+      ) {
         const directUri = await resolveSrvViaDoH(uri);
         return await new MongoClient(directUri).connect();
       }
@@ -120,7 +133,7 @@ async function getMongoClient(): Promise<MongoClient | null> {
   return global._mongoClientPromise;
 }
 
-export function createDefaultState(): RoadmapState {
+export function createDefaultState(userEmail = ""): RoadmapState {
   return {
     year: DEFAULT_ROADMAP_YEAR,
     targetGoal: DEFAULT_TARGET_GOAL_INR,
@@ -128,7 +141,7 @@ export function createDefaultState(): RoadmapState {
     walletSavings: [],
     expenses: [],
     settings: {
-      email: "",
+      email: userEmail,
       reminderEnabled: true,
       sendOnMilestone: true,
       targetGoal: DEFAULT_TARGET_GOAL_INR,
@@ -139,61 +152,158 @@ export function createDefaultState(): RoadmapState {
   };
 }
 
-export async function readState(): Promise<RoadmapState> {
+function getLocalStateFile(userEmail: string): string {
+  const safe = Buffer.from(normalizeEmail(userEmail)).toString("base64url");
+  return path.join(STATES_DIR, `${safe}.json`);
+}
+
+export async function findUserByEmail(email: string): Promise<UserRecord | null> {
+  const key = normalizeEmail(email);
   const client = await getMongoClient();
   if (client) {
-    const col = client.db(DB_NAME).collection<RoadmapDoc>(COLLECTION_NAME);
-    const existing = await col.findOne({ _id: STATE_DOC_ID });
+    const col = client.db(DB_NAME).collection<UserDoc>(USERS_COLLECTION);
+    const doc = await col.findOne({ _id: key });
+    if (!doc) return null;
+    return {
+      email: doc.email,
+      name: doc.name,
+      passwordHash: doc.passwordHash,
+      createdAt: doc.createdAt,
+    };
+  }
+
+  try {
+    const raw = await fs.readFile(USERS_FILE, "utf-8");
+    const users = JSON.parse(raw) as Record<string, UserRecord>;
+    return users[key] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function createUser(user: UserRecord): Promise<void> {
+  const key = normalizeEmail(user.email);
+  const record: UserRecord = { ...user, email: key };
+
+  const client = await getMongoClient();
+  if (client) {
+    const col = client.db(DB_NAME).collection<UserDoc>(USERS_COLLECTION);
+    await col.insertOne({ _id: key, ...record });
+    return;
+  }
+
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  let users: Record<string, UserRecord> = {};
+  try {
+    const raw = await fs.readFile(USERS_FILE, "utf-8");
+    users = JSON.parse(raw) as Record<string, UserRecord>;
+  } catch {
+    users = {};
+  }
+  users[key] = record;
+  await fs.writeFile(USERS_FILE, JSON.stringify(users, null, 2), "utf-8");
+}
+
+export async function readState(userEmail: string): Promise<RoadmapState> {
+  const key = normalizeEmail(userEmail);
+  const client = await getMongoClient();
+  if (client) {
+    const col = client.db(DB_NAME).collection<RoadmapDoc>(STATE_COLLECTION);
+    const existing = await col.findOne({ _id: key });
     if (existing?.data) {
+      if (!existing.data.settings.email) {
+        existing.data.settings.email = key;
+      }
       return existing.data;
     }
-    const initial = createDefaultState();
+    const initial = createDefaultState(key);
     await col.updateOne(
-      { _id: STATE_DOC_ID },
-      { $setOnInsert: { _id: STATE_DOC_ID, data: initial, updatedAt: new Date() } },
+      { _id: key },
+      { $setOnInsert: { _id: key, data: initial, updatedAt: new Date() } },
       { upsert: true }
     );
     return initial;
   }
 
-  // Local JSON file fallback when MONGODB_URI is not set
+  const filePath = getLocalStateFile(key);
   try {
-    const raw = await fs.readFile(DATA_FILE, "utf-8");
+    const raw = await fs.readFile(filePath, "utf-8");
     const parsed = JSON.parse(raw) as RoadmapState;
     if (!Array.isArray(parsed.days) || parsed.days.length !== 365) {
       parsed.days = createInitialDays();
     }
+    if (!parsed.settings.email) {
+      parsed.settings.email = key;
+    }
     return parsed;
   } catch {
-    const initial = createDefaultState();
-    await writeState(initial);
+    const initial = createDefaultState(key);
+    await writeState(key, initial);
     return initial;
   }
 }
 
-export async function writeState(state: RoadmapState): Promise<void> {
+export async function writeState(
+  userEmail: string,
+  state: RoadmapState
+): Promise<void> {
+  const key = normalizeEmail(userEmail);
   const client = await getMongoClient();
   if (client) {
-    const col = client.db(DB_NAME).collection<RoadmapDoc>(COLLECTION_NAME);
+    const col = client.db(DB_NAME).collection<RoadmapDoc>(STATE_COLLECTION);
     await col.updateOne(
-      { _id: STATE_DOC_ID },
+      { _id: key },
       { $set: { data: state, updatedAt: new Date() } },
       { upsert: true }
     );
     return;
   }
 
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(DATA_FILE, JSON.stringify(state, null, 2), "utf-8");
+  await fs.mkdir(STATES_DIR, { recursive: true });
+  await fs.writeFile(
+    getLocalStateFile(key),
+    JSON.stringify(state, null, 2),
+    "utf-8"
+  );
 }
 
 export async function mutateState(
+  userEmail: string,
   updater: (current: RoadmapState) => RoadmapState | Promise<RoadmapState>
 ): Promise<RoadmapState> {
-  const current = await readState();
+  const current = await readState(userEmail);
   const next = await updater(current);
-  await writeState(next);
+  await writeState(userEmail, next);
   return next;
+}
+
+export async function listAllUserStates(): Promise<
+  Array<{ userEmail: string; state: RoadmapState }>
+> {
+  const client = await getMongoClient();
+  if (client) {
+    const col = client.db(DB_NAME).collection<RoadmapDoc>(STATE_COLLECTION);
+    const docs = await col.find({}).toArray();
+    return docs
+      .filter((d) => d._id !== "default" && d.data)
+      .map((d) => ({ userEmail: d._id, state: d.data }));
+  }
+
+  try {
+    const files = await fs.readdir(STATES_DIR);
+    const results: Array<{ userEmail: string; state: RoadmapState }> = [];
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const email = Buffer.from(file.replace(/\.json$/, ""), "base64url").toString(
+        "utf-8"
+      );
+      const raw = await fs.readFile(path.join(STATES_DIR, file), "utf-8");
+      results.push({ userEmail: email, state: JSON.parse(raw) as RoadmapState });
+    }
+    return results;
+  } catch {
+    return [];
+  }
 }
 
 export function getStorageMode(): "mongodb" | "local-json" {
